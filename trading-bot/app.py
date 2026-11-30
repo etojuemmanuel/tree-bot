@@ -23,7 +23,7 @@ from tradingbot.server import serve, load_settings
 from tradingbot.engine_supervisor import EngineSupervisor
 
 
-def bot_loop(cfg, mode, speed, equity, interval, legacy=False, stop_event=None):
+def bot_loop(cfg, mode, speed, equity, interval, legacy=False, strategy_name=None, stop_event=None):
     db = Database(cfg.db_path)
     rng = random.Random()
     if mode == "sim":
@@ -102,9 +102,23 @@ def bot_loop(cfg, mode, speed, equity, interval, legacy=False, stop_event=None):
     if legacy:
         bot = Bot(cfg, db, broker, strat)                  # the original bot, random placeholder
     else:
+        if strategy_name not in ("tree", "candle", "confluence"):
+            raise ValueError("An explicit strategy is required: tree, candle, or confluence")
+
         cache = (MultiTimeframeContextCache() if cfg.ctx_tf == "M1"
                  else ContextCache(tf=cfg.ctx_tf, htf=cfg.ctx_htf))
-        bot = AdvancedBot(cfg, db, broker, ScannerStrategy(cfg, symbols, cache), cache)
+        if strategy_name == "candle":
+            from tradingbot.candle_strategy import CandleStrategy
+            selected_strategy = CandleStrategy(cfg, symbols)
+        elif strategy_name == "confluence":
+            from tradingbot.confluence_strategy import ConfluenceStrategy
+            selected_strategy = ConfluenceStrategy(cfg, symbols)
+        elif strategy_name == "tree":
+            selected_strategy = ScannerStrategy(cfg, symbols, cache)
+        else:
+            raise ValueError(f"Unknown strategy: {strategy_name}")
+
+        bot = AdvancedBot(cfg, db, broker, selected_strategy, cache)
     db.kv_set("run_mode", mode)
     if stop_event is None:
         stop_event = threading.Event()
@@ -157,6 +171,8 @@ def main():
                     help="override the profile timeframe")
     ap.add_argument("--symbols",
                     help="comma-separated broker symbols, e.g. EURUSD,GBPUSD,USDJPY")
+    ap.add_argument("--strategy", choices=["tree", "candle", "confluence"],
+                    required=True, help="required entry strategy; choose tree, candle, or confluence")
     ap.add_argument("--legacy", action="store_true", help="original bot with random placeholder signals")
     a = ap.parse_args()
 
@@ -178,7 +194,7 @@ def main():
         cfg.symbols = symbols
 
     token = os.environ.get("DASHBOARD_TOKEN") or secrets.token_urlsafe(8)
-    engine_args = (cfg, a.mode, a.speed, a.equity, a.interval, a.legacy)
+    engine_args = (cfg, a.mode, a.speed, a.equity, a.interval, a.legacy, a.strategy)
     supervisor = EngineSupervisor(bot_loop, args=engine_args)
 
     started, engine_state = supervisor.start()

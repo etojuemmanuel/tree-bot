@@ -30,7 +30,7 @@ class Bot:
             self.db.audit("bot", "account_unavailable", {"err": repr(e)})
             return
         self.risk.check_account(acct, now)
-        self.exec.reconcile(now)
+        self.exec.reconcile(now, acct)
         self.tree.expire(now)
 
         mode = self.kill.mode
@@ -38,7 +38,12 @@ class Bot:
             self.broker.close_all()
             return
         if mode == Mode.FREEZE:
-            self.broker.cancel_pending()
+            try:
+                self.broker.cancel_pending()
+            except Exception as e:
+                self.db.audit("exec", "pending_cancel_unverified", {
+                    "error": repr(e),
+                })
             return
         if mode == Mode.PAUSE:
             return
@@ -62,4 +67,11 @@ class Bot:
                 continue
             if node is None:
                 nid = self.tree.create_root(sig, d.risk_amount, now)
+                if nid is None:
+                    self.db.audit("bot", "duplicate_signal", {
+                        "signal_id": sig.signal_id,
+                        "symbol": sig.symbol,
+                        "side": sig.side,
+                    })
+                    continue
             self.exec.submit(nid, sig, spec, d.volume, d.risk_amount, now)

@@ -58,7 +58,7 @@ class AdvancedBot(Bot):
             return None
 
     def _same_symbol_pyramid_check(self, sig, acct, contexts, now):
-        """Allow only verified, profitable same-direction TreeBot add-ons."""
+        """Allow verified same-direction add-ons with reconciled protected positions."""
         nodes = [
             n for n in self.db.nodes("OPEN", "SENDING")
             if n["symbol"] == sig.symbol
@@ -88,40 +88,6 @@ class AdvancedBot(Bot):
         if now - sig.created_at < 0 or now - sig.created_at > cfg.signal_max_age_s:
             return reject("pyramiding_stale_signal")
 
-        if not isinstance(contexts, dict) or not {"M1", "M5"}.issubset(contexts):
-            return reject("pyramiding_missing_m1_m5")
-
-        try:
-            m1, m5 = contexts["M1"], contexts["M5"]
-            if len(m1) < 1 or len(m5) < 2:
-                return reject("pyramiding_insufficient_candles")
-
-            m1row = m1.iloc[-1]
-            latest, previous = m5.iloc[-1], m5.iloc[-2]
-            direction = 1 if sig.side == "BUY" else -1
-
-            m1_open, m1_close = float(m1row["open"]), float(m1row["close"])
-            m1_direction = int(m1row["direction"])
-            m1_ok = (
-                m1_direction == direction
-                and (m1_close > m1_open if direction == 1 else m1_close < m1_open)
-            )
-
-            m5_open, m5_close = float(latest["open"]), float(latest["close"])
-            previous_close = float(previous["close"])
-            m5_direction = int(latest["direction"])
-            m5_ok = (
-                m5_direction == direction
-                and (m5_close > m5_open if direction == 1 else m5_close < m5_open)
-                and (m5_close > previous_close if direction == 1 else m5_close < previous_close)
-            )
-            if not m1_ok:
-                return reject("pyramiding_m1_not_confirmed")
-            if not m5_ok:
-                return reject("pyramiding_m5_not_continuing")
-        except (KeyError, TypeError, ValueError, IndexError):
-            return reject("pyramiding_invalid_candle_data")
-
         try:
             live = [
                 p for p in self.broker.positions()
@@ -139,7 +105,6 @@ class AdvancedBot(Bot):
                 return reject("pyramiding_duplicate_live_position")
             by_client[pos.client_id] = pos
 
-        total_net = 0.0
         for node in nodes:
             cid = node["client_id"]
             pos = by_client.get(cid)
@@ -159,17 +124,6 @@ class AdvancedBot(Bot):
             ):
                 return reject("pyramiding_protection_missing")
 
-            try:
-                pnl = self.broker.floating_net_pnl(pos)
-                if pnl is None or not math.isfinite(float(pnl)):
-                    return reject("pyramiding_costs_unverified")
-                total_net += float(pnl)
-            except Exception:
-                return reject("pyramiding_pnl_unavailable")
-
-        if total_net <= 0:
-            return reject("pyramiding_group_not_profitable")
-
         return True, "pyramiding_approved", True
 
     def tick(self):
@@ -181,14 +135,19 @@ class AdvancedBot(Bot):
             db.audit("bot", "account_unavailable", {"err": repr(e)})
             return
         self.risk.check_account(acct, now)
-        self.exec.reconcile(now)
+        self.exec.reconcile(now, acct)
         self.tree.expire(now)
         mode = self.kill.mode
         if mode == Mode.LIQUIDATE:
             self.broker.close_all()
             return
         if mode == Mode.FREEZE:
-            self.broker.cancel_pending()
+            try:
+                self.broker.cancel_pending()
+            except Exception as e:
+                db.audit("exec", "pending_cancel_unverified", {
+                    "error": repr(e),
+                })
             return
         if mode == Mode.PAUSE:
             return
@@ -214,6 +173,8 @@ class AdvancedBot(Bot):
 
             if cfg.checklist_enabled:
                 ctx = self.cache.get(self.broker, sig.symbol)
+
+            if cfg.checklist_enabled:
                 if ctx is None:
                     db.decision(nid, False, "checklist:no_history", 0, 0)
                     continue

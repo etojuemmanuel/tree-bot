@@ -177,6 +177,10 @@ class SimBroker:
         for t in list(self._positions):
             self.close_position(t)
 
+    def pending_orders(self):
+        self._guard()
+        return []
+
     def cancel_pending(self):
         self._guard()
 

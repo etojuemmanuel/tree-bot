@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from tradingbot.broker_mt5 import MT5Broker, MAGIC
 from tradingbot.config import Config
-from tradingbot.models import Position
+from tradingbot.models import BrokerPending, Position
 
 
 class FakeMT5(types.ModuleType):
@@ -15,14 +15,38 @@ class FakeMT5(types.ModuleType):
     DEAL_ENTRY_IN = 0
     DEAL_ENTRY_OUT = 1
     RES_S_OK = 1
+    TRADE_ACTION_DEAL = 1
+    TRADE_ACTION_REMOVE = 2
+    ORDER_TYPE_BUY = 0
+    ORDER_TYPE_SELL = 1
+    POSITION_TYPE_BUY = 0
+    POSITION_TYPE_SELL = 1
+    ORDER_TIME_GTC = 0
+    ORDER_FILLING_IOC = 1
+    ORDER_FILLING_FOK = 0
+    ORDER_FILLING_RETURN = 2
+    TRADE_RETCODE_DONE = 10009
+    TRADE_RETCODE_DONE_PARTIAL = 10010
+    TRADE_RETCODE_PLACED = 10008
+    TRADE_RETCODE_REJECT = 10006
 
     def __init__(self):
         super().__init__("MetaTrader5")
         self.raw = SimpleNamespace(
             ticket=123, identifier=456, magic=MAGIC, comment="tm123",
             symbol="EURUSD", volume=0.10, profit=5.0, swap=0.20,
+            type=0, time=1000, price_open=1.1, sl=1.09, tp=1.12,
         )
+        self.positions_available = True
+        self.order_result = SimpleNamespace(
+            retcode=self.TRADE_RETCODE_DONE, order=999,
+            price=1.101, comment="done",
+        )
+        self.last_request = None
         self.trade_mode = 0
+        self.filling_mode = 2
+        self.orders = []
+        self.remove_orders_success = True
         self.deals = [
             SimpleNamespace(entry=0, commission=-0.35, fee=0.0),
         ]
@@ -37,7 +61,30 @@ class FakeMT5(types.ModuleType):
         )
 
     def positions_get(self, ticket=None):
-        return [self.raw] if ticket == 123 else []
+        if not self.positions_available:
+            return []
+        if ticket is None or ticket == self.raw.ticket:
+            return [self.raw]
+        return []
+
+    def symbol_info_tick(self, symbol):
+        return SimpleNamespace(bid=1.099, ask=1.101)
+
+    def order_send(self, request):
+        self.last_request = request
+        if request["action"] == self.TRADE_ACTION_REMOVE:
+            if self.remove_orders_success:
+                self.orders = [
+                    order for order in self.orders
+                    if order.ticket != request["order"]
+                ]
+        return self.order_result
+
+    def orders_get(self):
+        return tuple(self.orders)
+
+    def last_error(self):
+        return (1, "OK")
 
     def history_deals_get(self, position=None):
         return self.deals
@@ -50,7 +97,7 @@ class FakeMT5(types.ModuleType):
             volume_min=0.01, volume_step=0.01, volume_max=100.0,
             trade_tick_size=0.00001, trade_tick_value_loss=1.0,
             trade_tick_value=1.0, digits=5, trade_stops_level=0,
-            point=0.00001,
+            point=0.00001, filling_mode=self.filling_mode,
         )
 
 
@@ -118,6 +165,113 @@ class MT5FloatingPnLTests(unittest.TestCase):
             SimpleNamespace(entry=1, commission=0.0, fee=0.0)
         )
         self.assertIsNone(broker.floating_net_pnl(self.position))
+
+
+    def test_market_order_uses_actual_position_ticket_not_order_ticket(self):
+        broker = MT5Broker(cfg=Config())
+        pos = broker.send_market("tm123", "EURUSD", "BUY", 0.10, 1.09, 1.12)
+
+        self.assertEqual(pos.ticket, 123)
+        self.assertNotEqual(pos.ticket, self.mt5.order_result.order)
+        self.assertEqual(pos.volume, 0.10)
+        self.assertEqual(self.mt5.last_request["comment"], "tm123")
+
+    def test_partial_fill_returns_verified_actual_position_and_volume(self):
+        broker = MT5Broker(cfg=Config())
+        self.mt5.order_result.retcode = self.mt5.TRADE_RETCODE_DONE_PARTIAL
+        self.mt5.raw.volume = 0.04
+
+        pos = broker.send_market("tm123", "EURUSD", "BUY", 0.10, 1.09, 1.12)
+
+        self.assertEqual(pos.ticket, 123)
+        self.assertAlmostEqual(pos.volume, 0.04)
+
+    def test_partial_fill_without_visible_position_remains_pending(self):
+        broker = MT5Broker(cfg=Config())
+        self.mt5.order_result.retcode = self.mt5.TRADE_RETCODE_DONE_PARTIAL
+        self.mt5.positions_available = False
+
+        with self.assertRaises(BrokerPending):
+            broker.send_market("tm123", "EURUSD", "BUY", 0.10, 1.09, 1.12)
+
+    def test_done_without_visible_position_remains_pending(self):
+        broker = MT5Broker(cfg=Config())
+        self.mt5.positions_available = False
+
+        with self.assertRaises(BrokerPending):
+            broker.send_market("tm123", "EURUSD", "BUY", 0.10, 1.09, 1.12)
+
+    def test_fok_is_preferred_when_both_modes_are_supported(self):
+        broker = MT5Broker(cfg=Config())
+        self.mt5.filling_mode = 3
+        broker.send_market("tm123", "EURUSD", "BUY", 0.10, 1.09, 1.12)
+        self.assertEqual(
+            self.mt5.last_request["type_filling"],
+            self.mt5.ORDER_FILLING_FOK,
+        )
+
+    def test_unsupported_filling_mode_rejects_before_send(self):
+        broker = MT5Broker(cfg=Config())
+        self.mt5.symbol_info = lambda symbol: SimpleNamespace(
+            volume_min=0.01, volume_step=0.01, volume_max=100.0,
+            trade_tick_size=0.00001, trade_tick_value_loss=1.0,
+            trade_tick_value=1.0, digits=5, trade_stops_level=0,
+            point=0.00001, filling_mode=0,
+        )
+        with self.assertRaises(Exception):
+            broker.send_market("tm123", "EURUSD", "BUY", 0.10, 1.09, 1.12)
+        self.assertIsNone(self.mt5.last_request)
+
+    def test_placed_retcode_remains_pending(self):
+        broker = MT5Broker(cfg=Config())
+        self.mt5.order_result.retcode = self.mt5.TRADE_RETCODE_PLACED
+        self.mt5.orders = [
+            SimpleNamespace(
+                ticket=777, magic=MAGIC, comment="tm123",
+                symbol="EURUSD", volume_current=0.10,
+            )
+        ]
+        with self.assertRaises(BrokerPending):
+            broker.send_market("tm123", "EURUSD", "BUY", 0.10, 1.09, 1.12)
+
+        self.assertEqual(broker.pending_orders()[0]["client_id"], "tm123")
+
+    def test_partial_fill_with_residual_order_remains_pending(self):
+        broker = MT5Broker(cfg=Config())
+        self.mt5.order_result.retcode = self.mt5.TRADE_RETCODE_DONE_PARTIAL
+        self.mt5.raw.volume = 0.04
+        self.mt5.orders = [
+            SimpleNamespace(
+                ticket=778, magic=MAGIC, comment="tm123",
+                symbol="EURUSD", volume_current=0.06,
+            )
+        ]
+        with self.assertRaises(BrokerPending):
+            broker.send_market("tm123", "EURUSD", "BUY", 0.10, 1.09, 1.12)
+
+    def test_cancel_pending_verifies_order_disappears(self):
+        broker = MT5Broker(cfg=Config())
+        self.mt5.orders = [
+            SimpleNamespace(
+                ticket=779, magic=MAGIC, comment="tm123",
+                symbol="EURUSD", volume_current=0.10,
+            )
+        ]
+        broker.cancel_pending()
+        self.assertEqual(self.mt5.orders, [])
+
+    def test_cancel_pending_fails_if_order_remains(self):
+        broker = MT5Broker(cfg=Config())
+        self.mt5.remove_orders_success = False
+        self.mt5.orders = [
+            SimpleNamespace(
+                ticket=780, magic=MAGIC, comment="tm123",
+                symbol="EURUSD", volume_current=0.10,
+            )
+        ]
+        with self.assertRaises(BrokerPending):
+            broker.cancel_pending()
+        self.assertEqual(len(self.mt5.orders), 1)
 
 
 if __name__ == "__main__":

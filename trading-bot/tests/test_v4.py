@@ -68,6 +68,8 @@ class Risk(unittest.TestCase):
         self.now = self.broker.now()
 
     def test_overlapping_trade_is_allowed_at_half_risk(self):
+        self.cfg.block_correlated = True
+        self.cfg.correlated_risk_scale = 0.5
         self.db.add_node(level=0, state="OPEN", budget=1, planned_loss=1, symbol="EURUSD", side="BUY", risk_amount=5.0)
         sig = Signal("GBPUSD", "BUY", 0.0020, self.now)            # also short USD: overlaps
         d = self.bot.risk.evaluate(50.0, sig, self.broker.spec("GBPUSD"), self.broker.quote("GBPUSD"),

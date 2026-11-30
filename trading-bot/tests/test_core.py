@@ -3,6 +3,7 @@ import random
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -291,6 +292,281 @@ class KillSwitchRules(unittest.TestCase):
 
 
 class ExecutionSafety(unittest.TestCase):
+    def _open_test_position(self, cfg=None, side="BUY"):
+        bot, broker, db = make(one_shot(side=side), cfg=cfg)
+        bot.tick()
+        positions = broker.positions()
+        self.assertEqual(len(positions), 1)
+        node = db.nodes("OPEN", "SENDING")[0]
+        self.assertEqual(node["ticket"], positions[0].ticket)
+        return bot, broker, db, node, positions[0]
+
+    def test_sending_order_within_grace_reserves_planned_risk(self):
+        bot, broker, db, node, pos = self._open_test_position()
+        now = broker.now()
+        planned_risk = node["risk_amount"]
+
+        db.update_node(
+            node["node_id"],
+            state="SENDING",
+            ticket=None,
+            sent_ts=now,
+            live_risk_amount=999999.0,
+        )
+
+        self.assertTrue(
+            bot.exec._refresh_live_risk([], broker.account(), now)
+        )
+        refreshed = db.node(node["node_id"])
+        self.assertIsNone(refreshed["live_risk_amount"])
+        self.assertEqual(refreshed["risk_amount"], planned_risk)
+        self.assertEqual(bot.kill.mode, Mode.NONE)
+
+        bot.cfg.max_open_risk_pct = (
+            planned_risk / (2.0 * broker.account().equity)
+        )
+        decision = bot.risk.evaluate(
+            1000.0,
+            Signal("GBPUSD", "BUY", 0.0020, now),
+            broker.spec("GBPUSD"),
+            broker.quote("GBPUSD"),
+            broker.account(),
+            now,
+        )
+        self.assertFalse(decision.approved)
+        self.assertEqual(decision.reason, "no_risk_headroom")
+
+    def test_sending_order_missing_after_grace_pauses(self):
+        bot, broker, db, node, pos = self._open_test_position()
+        now = broker.now()
+        db.update_node(
+            node["node_id"],
+            state="SENDING",
+            ticket=None,
+            sent_ts=now - bot.cfg.send_grace_s - 1,
+        )
+
+        self.assertFalse(
+            bot.exec._refresh_live_risk([], broker.account(), now)
+        )
+        self.assertEqual(bot.kill.mode, Mode.PAUSE)
+        self.assertEqual(bot.kill.reason, "live_risk_position_missing")
+
+    def test_invalid_open_risk_pauses_and_rejects(self):
+        from unittest.mock import patch
+
+        for invalid_risk in (float("nan"), float("inf"), -1.0):
+            with self.subTest(invalid_risk=invalid_risk):
+                bot, broker, db, node, pos = self._open_test_position()
+                now = broker.now()
+                rows = db.nodes("OPEN", "SENDING")
+                rows[0]["live_risk_amount"] = invalid_risk
+
+                with patch.object(bot.risk.db, "nodes", return_value=rows):
+                    decision = bot.risk.evaluate(
+                        1000.0,
+                        Signal("GBPUSD", "BUY", 0.0020, now),
+                        broker.spec("GBPUSD"),
+                        broker.quote("GBPUSD"),
+                        broker.account(),
+                        now,
+                    )
+
+                self.assertFalse(decision.approved)
+                self.assertEqual(decision.reason, "invalid_open_risk")
+                self.assertEqual(bot.kill.mode, Mode.PAUSE)
+                self.assertEqual(bot.kill.reason, "invalid_open_risk")
+
+    def test_live_risk_uses_actual_position_and_costs_without_overwriting_plan(self):
+        cfg = Config(commission_per_lot=7.0, slippage_price=0.00002)
+        bot, broker, db, node, pos = self._open_test_position(cfg)
+        historical_risk = node["risk_amount"]
+        spec = broker.spec(pos.symbol)
+        extra_cost = 7.0 / (spec.tick_value / spec.tick_size) + 0.00002
+        expected = pos.volume * (
+            (abs(pos.open_price - pos.sl) + extra_cost)
+            / spec.tick_size * spec.tick_value
+        )
+
+        self.assertTrue(bot.exec._refresh_live_risk(broker.positions(), broker.account()))
+        refreshed = db.node(node["node_id"])
+        self.assertAlmostEqual(refreshed["live_risk_amount"], expected)
+        self.assertEqual(refreshed["risk_amount"], historical_risk)
+
+    def test_risk_manager_uses_live_risk_instead_of_stale_planned_risk(self):
+        bot, broker, db, node, pos = self._open_test_position()
+        self.assertTrue(bot.exec._refresh_live_risk(broker.positions(), broker.account()))
+        live_risk = db.node(node["node_id"])["live_risk_amount"]
+        self.assertIsNotNone(live_risk)
+
+        bot.cfg.max_open_risk_pct = live_risk / (2.0 * broker.account().equity)
+        decision = bot.risk.evaluate(
+            1000.0,
+            Signal("GBPUSD", "BUY", 0.0020, broker.now()),
+            broker.spec("GBPUSD"),
+            broker.quote("GBPUSD"),
+            broker.account(),
+            broker.now(),
+        )
+        self.assertFalse(decision.approved)
+        self.assertEqual(decision.reason, "no_risk_headroom")
+
+    def test_partial_fill_reserves_actual_risk_plus_residual_risk(self):
+        from dataclasses import replace
+
+        bot, broker, db, node, pos = self._open_test_position()
+        requested = float(node["requested_volume"])
+        filled = requested / 2.0
+        remaining = requested - filled
+
+        # Model a partial fill whose protective stop has moved farther away.
+        # This makes actual filled-position risk larger than the original plan.
+        changed = replace(
+            pos,
+            volume=filled,
+            sl=(
+                pos.open_price - 0.01
+                if pos.side == "BUY"
+                else pos.open_price + 0.01
+            ),
+        )
+        broker._positions[pos.ticket] = changed
+
+        pending = {
+            "client_id": pos.client_id,
+            "ticket": pos.ticket + 5000,
+            "symbol": pos.symbol,
+            "volume": remaining,
+        }
+        broker.pending_orders = lambda: [pending]
+
+        spec = broker.spec(pos.symbol)
+        extra_cost = (
+            bot.cfg.commission_per_lot / (spec.tick_value / spec.tick_size)
+            if bot.cfg.commission_per_lot
+            else 0.0
+        ) + bot.cfg.slippage_price
+        stop_distance = (
+            max(0.0, changed.open_price - changed.sl)
+            if changed.side == "BUY"
+            else max(0.0, changed.sl - changed.open_price)
+        )
+        actual_risk = filled * (
+            (stop_distance + extra_cost) / spec.tick_size * spec.tick_value
+        )
+        residual_risk = node["risk_amount"] * remaining / requested
+        expected_combined = actual_risk + residual_risk
+
+        # Repeated reconciliation must preserve the combined reservation.
+        for _ in range(2):
+            bot.exec.reconcile(broker.now(), broker.account())
+            refreshed = db.node(node["node_id"])
+            self.assertAlmostEqual(
+                refreshed["live_risk_amount"], expected_combined
+            )
+            self.assertEqual(bot.kill.mode, Mode.PAUSE)
+            self.assertEqual(bot.kill.reason, "live_risk_residual_order")
+
+        # Once the broker confirms the residual order is gone, only the
+        # actual filled-position risk remains reserved.
+        broker.pending_orders = lambda: []
+        bot.exec.reconcile(broker.now(), broker.account())
+        refreshed = db.node(node["node_id"])
+        self.assertAlmostEqual(refreshed["live_risk_amount"], actual_risk)
+
+        # Reconciliation must not automatically clear a safety pause.
+        self.assertEqual(bot.kill.mode, Mode.PAUSE)
+
+    def test_break_even_and_profit_locking_stops_keep_cost_reservation(self):
+        from dataclasses import replace
+
+        cfg = Config(commission_per_lot=7.0, slippage_price=0.00002)
+
+        for side in ("BUY", "SELL"):
+            for stop_kind in ("break_even", "profit_lock"):
+                with self.subTest(side=side, stop_kind=stop_kind):
+                    bot, broker, db, node, pos = self._open_test_position(
+                        cfg=cfg, side=side
+                    )
+
+                    if stop_kind == "break_even":
+                        stop = pos.open_price
+                    elif side == "BUY":
+                        stop = pos.open_price + 0.001
+                    else:
+                        stop = pos.open_price - 0.001
+
+                    broker._positions[pos.ticket] = replace(pos, sl=stop)
+
+                    spec = broker.spec(pos.symbol)
+                    extra_cost = (
+                        cfg.commission_per_lot
+                        / (spec.tick_value / spec.tick_size)
+                        + cfg.slippage_price
+                    )
+                    expected = (
+                        pos.volume
+                        * extra_cost
+                        / spec.tick_size
+                        * spec.tick_value
+                    )
+
+                    self.assertTrue(
+                        bot.exec._refresh_live_risk(
+                            broker.positions(), broker.account()
+                        )
+                    )
+                    self.assertAlmostEqual(
+                        db.node(node["node_id"])["live_risk_amount"],
+                        expected,
+                    )
+                    self.assertEqual(bot.kill.mode, Mode.NONE)
+
+    def test_fractional_pending_order_ticket_is_rejected(self):
+        bot, broker, db, node, pos = self._open_test_position()
+        broker.pending_orders = lambda: [{
+            "client_id": pos.client_id,
+            "ticket": pos.ticket + 0.5,
+            "symbol": pos.symbol,
+            "volume": 0.01,
+        }]
+
+        bot.exec.reconcile(broker.now(), broker.account())
+
+        self.assertEqual(bot.kill.mode, Mode.PAUSE)
+        self.assertEqual(
+            bot.kill.reason,
+            "pending_order_invalid_identity_or_volume",
+        )
+
+    def test_missing_protective_stop_pauses_without_closing_position(self):
+        bot, broker, db, node, pos = self._open_test_position()
+        from dataclasses import replace
+        broker._positions[pos.ticket] = replace(pos, sl=0.0)
+
+        self.assertFalse(bot.exec._refresh_live_risk(broker.positions(), broker.account()))
+        self.assertEqual(bot.kill.mode, Mode.PAUSE)
+        self.assertEqual(bot.kill.reason, "live_risk_invalid_position_data")
+        self.assertIsNotNone(broker.find_position(pos.client_id))
+
+    def test_position_ticket_mismatch_pauses_without_closing_position(self):
+        bot, broker, db, node, pos = self._open_test_position()
+        db.update_node(node["node_id"], ticket=pos.ticket + 999)
+
+        self.assertFalse(bot.exec._refresh_live_risk(broker.positions(), broker.account()))
+        self.assertEqual(bot.kill.mode, Mode.PAUSE)
+        self.assertEqual(bot.kill.reason, "live_risk_position_mismatch")
+        self.assertIsNotNone(broker.find_position(pos.client_id))
+
+    def test_demo_live_risk_cap_breach_pauses_without_closing_position(self):
+        bot, broker, db, node, pos = self._open_test_position()
+        bot.cfg.demo_risk_cap_pct = 0.000001
+
+        self.assertFalse(bot.exec._refresh_live_risk(broker.positions(), broker.account()))
+        self.assertEqual(bot.kill.mode, Mode.PAUSE)
+        self.assertEqual(bot.kill.reason, "live_risk_demo_cap_exceeded")
+        self.assertIsNotNone(broker.find_position(pos.client_id))
+
     def test_demo_cap_pauses_on_unmanaged_position_without_closing_it(self):
         bot, broker, db = make(one_shot(), cfg=Config(demo_risk_cap_pct=0.001))
         external = broker.send_market(
@@ -323,6 +599,30 @@ class ExecutionSafety(unittest.TestCase):
 
         self.assertEqual(bot.kill.mode, Mode.NONE)
         self.assertEqual(len(broker.positions()), 2)
+
+    def test_duplicate_root_creation_is_not_submitted(self):
+        bot, broker, db = make(one_shot())
+        with patch.object(bot.tree, "create_root", return_value=None), \
+             patch.object(bot.exec, "submit") as submit:
+            bot.tick()
+
+        submit.assert_not_called()
+        count = db.conn.execute(
+            "SELECT COUNT(*) FROM audit WHERE event_type='duplicate_signal'"
+        ).fetchone()[0]
+        self.assertEqual(count, 1)
+
+    def test_unconfirmed_order_stays_sending_and_pauses(self):
+        bot, broker, db = make(one_shot())
+        broker.fail_next = "disconnect"
+
+        bot.tick()
+
+        self.assertEqual(len(db.nodes("SENDING")), 1)
+        self.assertEqual(db.nodes("SENDING")[0]["client_id"], "tm1a1")
+        self.assertEqual(bot.kill.mode, Mode.PAUSE)
+        self.assertEqual(bot.kill.reason, "ambiguous_order_state")
+        self.assertEqual(broker.send_calls, 1)
 
     def test_lost_ack_does_not_duplicate_order(self):
         bot, broker, db = make(one_shot())
@@ -380,6 +680,85 @@ class ExecutionSafety(unittest.TestCase):
         broker.connected = False
         bot.tick()
         self.assertEqual(bot.kill.mode, Mode.PAUSE)
+
+
+    def test_partial_fill_found_during_ambiguous_resolution_pauses(self):
+        from dataclasses import replace
+
+        bot, broker, db = make(one_shot())
+        broker.fail_next = "lost_ack"
+        original_send = broker.send_market
+
+        def partial_lost_ack(*args, **kwargs):
+            try:
+                return original_send(*args, **kwargs)
+            except TimeoutError:
+                pos = broker.positions()[0]
+                broker._positions[pos.ticket] = replace(
+                    pos, volume=pos.volume / 2.0
+                )
+                raise
+
+        broker.send_market = partial_lost_ack
+        bot.tick()
+
+        node = db.nodes("OPEN")[0]
+        pos = broker.positions()[0]
+        self.assertAlmostEqual(node["volume"], pos.volume)
+        self.assertLess(node["volume"], node["requested_volume"])
+        self.assertEqual(bot.kill.mode, Mode.PAUSE)
+        self.assertEqual(bot.kill.reason, "partial_fill_detected")
+        self.assertEqual(broker.send_calls, 1)
+
+    def test_partial_fill_found_during_sending_reconciliation_pauses(self):
+        from dataclasses import replace
+
+        bot, broker, db, node, pos = self._open_test_position()
+        partial = replace(pos, volume=pos.volume / 2.0)
+        broker._positions[pos.ticket] = partial
+        db.update_node(
+            node["node_id"], state="SENDING", ticket=None, opened_ts=None
+        )
+
+        bot.exec.reconcile(broker.now(), broker.account())
+
+        adopted = db.node(node["node_id"])
+        self.assertEqual(adopted["state"], "OPEN")
+        self.assertEqual(adopted["ticket"], pos.ticket)
+        self.assertAlmostEqual(adopted["volume"], partial.volume)
+        self.assertLess(adopted["volume"], adopted["requested_volume"])
+        self.assertEqual(bot.kill.mode, Mode.PAUSE)
+        self.assertEqual(bot.kill.reason, "partial_fill_detected")
+
+    def test_partial_late_fill_adoption_pauses(self):
+        from dataclasses import replace
+
+        bot, broker, db, node, pos = self._open_test_position()
+        partial = replace(pos, volume=pos.volume / 2.0)
+        broker._positions[pos.ticket] = partial
+        db.update_node(node["node_id"], state="CANCELLED", ticket=None)
+
+        bot.exec.reconcile(broker.now(), broker.account())
+
+        adopted = db.node(node["node_id"])
+        self.assertEqual(adopted["state"], "OPEN")
+        self.assertEqual(adopted["ticket"], pos.ticket)
+        self.assertAlmostEqual(adopted["volume"], partial.volume)
+        self.assertLess(adopted["volume"], adopted["requested_volume"])
+        self.assertEqual(bot.kill.mode, Mode.PAUSE)
+        self.assertEqual(bot.kill.reason, "partial_fill_detected")
+
+    def test_missing_pending_order_visibility_pauses_reconciliation(self):
+        bot, broker, db = make(one_shot())
+        broker.pending_orders = None
+
+        bot.exec.reconcile(broker.now(), broker.account())
+
+        self.assertEqual(bot.kill.mode, Mode.PAUSE)
+        self.assertEqual(
+            bot.kill.reason, "pending_order_visibility_unavailable"
+        )
+        self.assertEqual(db.nodes("OPEN", "SENDING"), [])
 
 
 class FullSimulationInvariants(unittest.TestCase):

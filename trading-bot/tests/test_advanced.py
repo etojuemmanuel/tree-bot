@@ -258,11 +258,13 @@ class RiskIntegration(unittest.TestCase):
         self.assertTrue(self.ev().approved)  # fifth position is allowed
 
     def test_never_two_open_from_the_same_tree(self):
+        self.cfg.one_open_per_tree = True
         self.open_node("EURUSD", "BUY", root=7)
         self.assertEqual(self.ev(root=7).reason, "same_tree_open")
         self.assertTrue(self.ev(root=8).approved)
 
     def test_never_two_open_positions_on_the_same_symbol(self):
+        self.cfg.one_open_per_symbol = True
         self.open_node("EURUSD", "BUY", root=7)
         sig = Signal("EURUSD", "SELL", 0.0020, self.now)
         decision = self.bot.risk.evaluate(
@@ -312,6 +314,30 @@ class RiskIntegration(unittest.TestCase):
         sig = Signal("EURUSD", side, 0.0020, self.now)
         return pos, sig, {"M1": m1, "M5": m5}, self.acct
 
+    def test_pyramiding_allows_directional_m5_without_close_continuation(self):
+        from unittest.mock import patch
+
+        for side in ("BUY", "SELL"):
+            with self.subTest(side=side):
+                self.setUp()  # Isolate each direction from the previous position.
+                _, sig, contexts, acct = self.pyramid_fixture(side)
+                direction = 1 if side == "BUY" else -1
+                previous_close = float(contexts["M5"].iloc[-2]["close"])
+
+                # Directional candle, but close does not exceed previous close.
+                contexts["M5"].loc[contexts["M5"].index[-1], "open"] = (
+                    previous_close - direction * 0.0001
+                )
+                contexts["M5"].loc[contexts["M5"].index[-1], "close"] = previous_close
+
+                with patch.object(self.broker, "floating_net_pnl", return_value=10.0):
+                    allowed, reason, _ = self.bot._same_symbol_pyramid_check(
+                        sig, acct, contexts, self.now
+                    )
+
+                self.assertTrue(allowed)
+                self.assertEqual(reason, "pyramiding_approved")
+
     def test_pyramiding_approves_profitable_confirmed_group(self):
         from unittest.mock import patch
 
@@ -332,11 +358,11 @@ class RiskIntegration(unittest.TestCase):
             allowed, reason, found = self.bot._same_symbol_pyramid_check(
                 sig, acct, contexts, self.now
             )
-        self.assertFalse(allowed)
-        self.assertEqual(reason, "pyramiding_group_not_profitable")
+        self.assertTrue(allowed)
+        self.assertEqual(reason, "pyramiding_approved")
         self.assertTrue(found)
 
-    def test_pyramiding_rejects_unconfirmed_m1(self):
+    def test_pyramiding_allows_unconfirmed_m1(self):
         from unittest.mock import patch
 
         _, sig, contexts, acct = self.pyramid_fixture()
@@ -345,8 +371,20 @@ class RiskIntegration(unittest.TestCase):
             allowed, reason, _ = self.bot._same_symbol_pyramid_check(
                 sig, acct, contexts, self.now
             )
-        self.assertFalse(allowed)
-        self.assertEqual(reason, "pyramiding_m1_not_confirmed")
+        self.assertTrue(allowed)
+        self.assertEqual(reason, "pyramiding_approved")
+
+    def test_pyramiding_allows_neutral_m1_trend_with_aligned_candle(self):
+        from unittest.mock import patch
+
+        _, sig, contexts, acct = self.pyramid_fixture()
+        contexts["M1"].loc[0, "direction"] = 0
+        with patch.object(self.broker, "floating_net_pnl", return_value=10.0):
+            allowed, reason, _ = self.bot._same_symbol_pyramid_check(
+                sig, acct, contexts, self.now
+            )
+        self.assertTrue(allowed)
+        self.assertEqual(reason, "pyramiding_approved")
 
     def test_pyramiding_rejects_missing_protective_stop(self):
         from dataclasses import replace
@@ -413,6 +451,8 @@ class RiskIntegration(unittest.TestCase):
         self.assertTrue(found)
 
     def test_drawdown_ladder_scales_planned_risk(self):
+        self.cfg.equity_guard_enabled = True
+        self.bot = AdvancedBot(self.cfg, self.db, self.broker, lambda n, b: [])
         self.bot.guard.update(10000, 0)
         self.bot.guard.update(9750, 1)                                       # -2.5% -> 50% risk
         d = self.ev(planned=50.0)
@@ -420,6 +460,7 @@ class RiskIntegration(unittest.TestCase):
         self.assertLessEqual(d.risk_amount, 25.0)
 
     def test_marginal_wins_do_not_fund_children(self):
+        self.cfg.child_min_win_r = 1.0
         tree = TreeManager(self.db, self.cfg)
         rid = tree.create_root(Signal("EURUSD", "BUY", 0.002, 0), 50.0, 0)
         self.db.update_node(rid, risk_amount=50.0)
@@ -431,7 +472,13 @@ class RiskIntegration(unittest.TestCase):
 
 class FullRun(unittest.TestCase):
     def test_invariants_with_everything_on(self):
-        cfg = Config.improved()
+        cfg = Config.improved(
+            checklist_enabled=True,
+            equity_guard_enabled=True,
+            one_open_per_tree=True,
+            one_open_per_symbol=True,
+            pyramiding_enabled=False,
+        )
         broker = SimBroker(seed=5, t0=T0, trend=0.000004)
         broker.warmup(700)
         rng = random.Random(9)
@@ -444,7 +491,7 @@ class FullRun(unittest.TestCase):
         for _ in range(700):
             bot.tick()
             op = db.nodes("OPEN", "SENDING")
-            self.assertLessEqual(len(op), cfg.max_open)                       # no proven edge yet -> 2
+            self.assertLessEqual(len(op), 1)  # One symbol, one open position in this test.
             roots = [n["root_id"] for n in op]
             self.assertEqual(len(roots), len(set(roots)))                     # one per tree
             broker.step()

@@ -85,6 +85,7 @@ class Config:
     sim_commission_per_lot: float = 7.0   # simulator round-turn commission per 1.0 lot
     slippage_price: float = 0.0            # slippage allowance in price units, added to every trade's cost
     max_trades_per_day: int = 0            # 0 = no cap
+    confluence_min_score: int = 4           # require at least 4 of 5 confluence conditions
 
     @classmethod
     def scalp(cls, **kw):
@@ -112,11 +113,12 @@ class Config:
     @classmethod
     def improved(cls, **kw):
         """Preset with all advancements on."""
-        base = dict(checklist_enabled=True, equity_guard_enabled=True, journal_enabled=True,
-                    multi_slot_enabled=True, one_open_per_tree=True, one_open_per_symbol=True,
-                    child_min_win_r=1.0,
+        base = dict(checklist_enabled=False, equity_guard_enabled=False, journal_enabled=True,
+                    multi_slot_enabled=False, one_open_per_tree=False, one_open_per_symbol=False,
+                    pyramiding_enabled=True, block_correlated=False,
+                    correlated_risk_scale=0.0, child_min_win_r=0.0,
                     merge_small_children=True, dust_use_full_budget=True, max_queued_children=4,
-                    correlated_risk_scale=0.5, weekly_loss_pct=0.04, daily_loss_pct=0.02,
+                    weekly_loss_pct=0.04, daily_loss_pct=0.02,
                     child_ttl_s=7 * 24 * 3600, ck_room_r=1.5)
         base.update(kw)
         return cls(**base)

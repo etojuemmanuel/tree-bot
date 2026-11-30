@@ -114,8 +114,29 @@ def build_context(df: pd.DataFrame, htf: str = "4h") -> pd.DataFrame:
     ctx.loc[own_sma.isna() | own_sma.shift(10).isna(), "direction"] = 0
     ctx["direction"] = ctx["direction"].astype(int)
 
-    # Higher-timeframe trend. shift(1): only COMPLETED higher-timeframe bars are visible.
-    h4 = df.resample(htf).agg(OHLC).dropna()
+    # Higher-timeframe trend. Only complete source-candle groups are valid.
+    # shift(1): only COMPLETED higher-timeframe bars are visible.
+    if len(df.index) >= 2:
+        source_seconds = int(
+            df.index.to_series().diff().dropna().median().total_seconds()
+        )
+        htf_seconds = int(
+            pd.tseries.frequencies.to_offset(htf).nanos // 1_000_000_000
+        )
+
+        if source_seconds <= 0 or htf_seconds <= 0 or htf_seconds % source_seconds:
+            raise ValueError("Source and higher timeframe intervals are incompatible")
+
+        expected_candles = htf_seconds // source_seconds
+        grouped = df.resample(htf)
+        h4 = grouped.agg(OHLC)
+        counts = grouped["close"].count()
+
+        # Exclude incomplete higher-timeframe buckets.
+        h4 = h4.loc[counts == expected_candles].dropna()
+    else:
+        h4 = pd.DataFrame(columns=list(OHLC), dtype=float)
+
     sma = h4["close"].rolling(50).mean()
     up = (h4["close"] > sma) & (sma > sma.shift(10))
     dn = (h4["close"] < sma) & (sma < sma.shift(10))
@@ -206,9 +227,12 @@ class ContextCache:
     MAX_RETRY_SECONDS = 300
 
     def __init__(self, bars: int = 450, tf: str = "H1", htf: str = "4h",
-                 retry_seconds: float = 15):
+                 retry_seconds: float = 15, refresh_bars: int = 2):
+        if isinstance(refresh_bars, bool) or not isinstance(refresh_bars, int) or refresh_bars < 1:
+            raise ValueError("refresh_bars must be a positive integer")
         self.bars, self.tf, self.htf = bars, tf, htf
         self.retry_seconds = retry_seconds
+        self.refresh_bars = refresh_bars
         self._store = {}
         self._cycle_store = {}
         self._next_refresh = {}
@@ -257,10 +281,57 @@ class ContextCache:
             self._retry_attempts.pop(symbol, None)
             bar_seconds = self.TF_SECONDS.get(self.tf, 3600)
             key_seconds = int(key.value // 1_000_000_000)
-            self._next_refresh[symbol] = key_seconds + (2 * bar_seconds)
+            self._next_refresh[symbol] = key_seconds + (
+                self.refresh_bars * bar_seconds
+            )
 
         self._cycle_store[symbol] = ctx
         return ctx
+
+
+class PyramidingContextCache:
+    """Fresh, completed M1/M5 contexts for verified same-symbol add-ons."""
+
+    TIMEFRAMES = {
+        "M1": ("5min", 1),
+        "M5": ("15min", 1),
+    }
+
+    def __init__(self, bars: int = 450, retry_seconds: float = 15):
+        self.caches = {
+            tf: ContextCache(
+                bars=bars,
+                tf=tf,
+                htf=htf,
+                retry_seconds=retry_seconds,
+                refresh_bars=refresh_bars,
+            )
+            for tf, (htf, refresh_bars) in self.TIMEFRAMES.items()
+        }
+
+    def begin_cycle(self):
+        for cache in self.caches.values():
+            cache.begin_cycle()
+
+    def get(self, broker, symbol):
+        now = broker.now()
+        contexts = {}
+
+        for tf, cache in self.caches.items():
+            context = cache.get(broker, symbol)
+            if context is None or context.empty:
+                return None
+
+            bar_seconds = ContextCache.TF_SECONDS[tf]
+            latest_open = int(context.index[-1].timestamp())
+            age = now - (latest_open + bar_seconds)
+
+            if age < -bar_seconds or age > 2 * bar_seconds:
+                return None
+
+            contexts[tf] = context
+
+        return contexts
 
 
 class MultiTimeframeContextCache:

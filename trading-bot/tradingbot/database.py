@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS nodes(
   state TEXT NOT NULL,
   budget REAL NOT NULL, planned_loss REAL NOT NULL,
   symbol TEXT, side TEXT, client_id TEXT, ticket INTEGER, attempts INTEGER DEFAULT 0,
-  volume REAL, entry REAL, sl REAL, tp REAL, risk_amount REAL, net_pnl REAL,
+  volume REAL, requested_volume REAL, entry REAL, sl REAL, tp REAL, risk_amount REAL, live_risk_amount REAL, net_pnl REAL,
   signal_id TEXT,
   created_ts REAL, sent_ts REAL, opened_ts REAL, closed_ts REAL, expires_ts REAL
 );
@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS snapshots(ts REAL, balance REAL, equity REAL, margin_
 
 NODE_COLS = {
     "parent_id", "root_id", "level", "state", "budget", "planned_loss", "symbol", "side",
-    "client_id", "ticket", "attempts", "volume", "entry", "sl", "tp", "risk_amount",
+    "client_id", "ticket", "attempts", "volume", "requested_volume", "entry", "sl", "tp", "risk_amount", "live_risk_amount",
     "net_pnl", "created_ts", "sent_ts", "opened_ts", "closed_ts", "expires_ts", "signal_id",
 }
 
@@ -40,6 +40,10 @@ class Database:
         columns = {r[1] for r in self.conn.execute("PRAGMA table_info(nodes)")}
         if "signal_id" not in columns:
             self.conn.execute("ALTER TABLE nodes ADD COLUMN signal_id TEXT")
+        if "live_risk_amount" not in columns:
+            self.conn.execute("ALTER TABLE nodes ADD COLUMN live_risk_amount REAL")
+        if "requested_volume" not in columns:
+            self.conn.execute("ALTER TABLE nodes ADD COLUMN requested_volume REAL")
         self.conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_nodes_signal_id "
             "ON nodes(signal_id) WHERE signal_id IS NOT NULL"

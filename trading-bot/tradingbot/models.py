@@ -17,6 +17,10 @@ class BrokerReject(Exception):
     """The broker DEFINITELY refused the order (nothing was opened)."""
 
 
+class BrokerPending(Exception):
+    """The broker may have accepted an order; its execution is not verified."""
+
+
 @dataclass(frozen=True)
 class SymbolSpec:
     symbol: str

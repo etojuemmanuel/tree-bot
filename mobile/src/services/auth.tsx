@@ -46,11 +46,33 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   async function signIn(email: string, password: string) {
-    const { error } = await supabase.auth.signInWithPassword({
+    const { data, error } = await supabase.auth.signInWithPassword({
       email: email.trim(),
       password,
     });
     if (error) throw error;
+
+    // Notify the signed-in user's registered email without delaying login.
+    const accessToken = data.session?.access_token;
+    if (accessToken) {
+      void supabase.functions
+        .invoke('login-connection-email', {
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+          },
+        })
+        .then(({ error: notificationError }) => {
+          if (notificationError) {
+            console.warn(
+              'TreeBot login email notification failed:',
+              notificationError.message,
+            );
+          }
+        })
+        .catch((notificationError) => {
+          console.warn('TreeBot email notification error:', notificationError);
+        });
+    }
   }
 
   async function signUp(email: string, password: string) {

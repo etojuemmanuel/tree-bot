@@ -113,8 +113,14 @@ class RiskManager:
         scale = getattr(c, "correlated_risk_scale", 0.0)
         if c.block_correlated and scale > 0:
             new = _ccy(sig.symbol, sig.side)
-            if any(new.get(ccy) == s for n in open_nodes for ccy, s in _ccy(n["symbol"], n["side"]).items()):
-                planned_loss = planned_loss * scale       # overlapping bet: smaller size, not a refusal
+            overlaps = any(
+                new.get(ccy) == side
+                for n in open_nodes
+                if not (allow_same_symbol and n["symbol"] == sig.symbol)
+                for ccy, side in _ccy(n["symbol"], n["side"]).items()
+            )
+            if overlaps:
+                planned_loss = planned_loss * scale
         # Allocation limits the equity base used for all risk calculations.
         allocation = float(getattr(c, "allocated_capital", 0.0) or 0.0)
         risk_equity = min(acct.equity, allocation) if allocation > 0 else acct.equity
@@ -133,7 +139,28 @@ class RiskManager:
         total_risk_cap = c.max_open_risk_pct * risk_equity
         if demo_pct > 0:
             total_risk_cap = min(total_risk_cap, demo_cap)
-        headroom = total_risk_cap - sum(n["risk_amount"] or 0 for n in open_nodes)
+        open_risk = 0.0
+        for n in open_nodes:
+            raw_risk = (
+                n["live_risk_amount"]
+                if n.get("live_risk_amount") is not None
+                else (n["risk_amount"] or 0)
+            )
+            try:
+                position_risk = float(raw_risk)
+            except (TypeError, ValueError, OverflowError):
+                position_risk = float("nan")
+
+            if not math.isfinite(position_risk) or position_risk < 0:
+                self.kill.trigger(Mode.PAUSE, "invalid_open_risk")
+                return reject("invalid_open_risk")
+
+            open_risk += position_risk
+            if not math.isfinite(open_risk):
+                self.kill.trigger(Mode.PAUSE, "invalid_open_risk")
+                return reject("invalid_open_risk")
+
+        headroom = total_risk_cap - open_risk
         cap = min(budget_cap, headroom)
         vol = floor_step(cap / loss_per_lot, spec.volume_step)
         if vol < spec.volume_min - 1e-12:
@@ -143,8 +170,10 @@ class RiskManager:
         if c.block_correlated and scale <= 0:
             new = _ccy(sig.symbol, sig.side)
             for n in open_nodes:
-                for ccy, s in _ccy(n["symbol"], n["side"]).items():
-                    if new.get(ccy) == s:
+                if allow_same_symbol and n["symbol"] == sig.symbol:
+                    continue
+                for ccy, side in _ccy(n["symbol"], n["side"]).items():
+                    if new.get(ccy) == side:
                         return reject("correlated_exposure")
 
         risk = vol * loss_per_lot
