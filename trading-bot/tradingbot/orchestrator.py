@@ -30,7 +30,7 @@ class Bot:
             self.db.audit("bot", "account_unavailable", {"err": repr(e)})
             return
         self.risk.check_account(acct, now)
-        self.exec.reconcile(now)
+        self.exec.reconcile(now, acct)
         self.tree.expire(now)
 
         mode = self.kill.mode
@@ -38,7 +38,12 @@ class Bot:
             self.broker.close_all()
             return
         if mode == Mode.FREEZE:
-            self.broker.cancel_pending()
+            try:
+                self.broker.cancel_pending()
+            except Exception as e:
+                self.db.audit("exec", "pending_cancel_unverified", {
+                    "error": repr(e),
+                })
             return
         if mode == Mode.PAUSE:
             return
@@ -49,7 +54,10 @@ class Bot:
                       sum(1 for n in open_nodes if n["level"] > 0), self.cfg)
         for node, sig in plan:
             spec, quote = self.broker.spec(sig.symbol), self.broker.quote(sig.symbol)
-            planned = node["planned_loss"] if node else self.cfg.root_risk_pct * acct.equity
+            allocation = float(getattr(self.cfg, "allocated_capital", 0.0) or 0.0)
+            risk_equity = min(acct.equity, allocation) if allocation > 0 else acct.equity
+            risk_amount = float(getattr(self.cfg, "risk_per_trade_amount", 0.0) or 0.0)
+            planned = node["planned_loss"] if node else (risk_amount if risk_amount > 0 else self.cfg.root_risk_pct * risk_equity)
             nid = node["node_id"] if node else None
             d = self.risk.evaluate(planned, sig, spec, quote, acct, now, nid)
             if not d.approved:
@@ -59,4 +67,11 @@ class Bot:
                 continue
             if node is None:
                 nid = self.tree.create_root(sig, d.risk_amount, now)
+                if nid is None:
+                    self.db.audit("bot", "duplicate_signal", {
+                        "signal_id": sig.signal_id,
+                        "symbol": sig.symbol,
+                        "side": sig.side,
+                    })
+                    continue
             self.exec.submit(nid, sig, spec, d.volume, d.risk_amount, now)

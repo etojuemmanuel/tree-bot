@@ -17,6 +17,10 @@ class BrokerReject(Exception):
     """The broker DEFINITELY refused the order (nothing was opened)."""
 
 
+class BrokerPending(Exception):
+    """The broker may have accepted an order; its execution is not verified."""
+
+
 @dataclass(frozen=True)
 class SymbolSpec:
     symbol: str
@@ -36,6 +40,7 @@ class AccountInfo:
     margin_free: float
     is_demo: bool
     hedging: bool
+    currency: str = "SIM"
 
 
 @dataclass(frozen=True)
@@ -45,6 +50,9 @@ class Signal:
     stop_distance: float       # price units between entry and stop
     created_at: float          # unix seconds
     strategy: str = "placeholder-v0"
+    quality_score: float = 0.0
+    root_id: int | None = None
+    signal_id: str | None = None
 
 
 @dataclass(frozen=True)
